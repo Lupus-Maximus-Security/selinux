@@ -163,7 +163,6 @@ class AccessVector(util.Comparison):
             # trying to compare to foreign type
             return NotImplemented
 
-
 def avrule_to_access_vectors(avrule):
     """Convert an avrule into a list of access vectors.
 
@@ -292,8 +291,7 @@ class AccessVectorSet:
         else:
             cls[av.obj_class, av.type] = av
 
-        if audit_msg:
-            cls[av.obj_class, av.type].audit_msgs.append(audit_msg)
+        cls[av.obj_class, av.type].audit_msgs.append(audit_msg)
 
 def avs_extract_types(avs):
     types = refpolicy.IdSet()
@@ -313,6 +311,8 @@ def avs_extract_obj_perms(avs):
             perms[av.obj_class] = s
         s.update(av.perms)
     return perms
+
+
 
 class RoleTypeSet:
     """A non-overlapping set of role type statements.

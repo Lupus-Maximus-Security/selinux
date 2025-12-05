@@ -301,19 +301,29 @@ def explain_access(av, ml=None, verbosity=SHORT_EXPLANATION):
                      (str(msg.scontext), str(msg.tcontext)))
             s.append('  class="%s" perms="%s"' %
                      (msg.tclass, refpolicy.list_to_space_str(msg.accesses)))
-            s.append('  comm="%s" exe="%s" path="%s"' % (msg.comm, msg.exe, msg.path))
+            s.append('  comm="%s" exe="%s" path="%s"' % (msg.comm, msg.exe, msg.name))
             s.extend(textwrap.wrap('message="' + msg.message + '"', 80, initial_indent="  ",
                                    subsequent_indent="   "))
         explain_interfaces()
     elif verbosity:
         s.append(' src="%s" tgt="%s" class="%s", perms="%s"' %
                  (av.src_type, av.tgt_type, av.obj_class, av.perms.to_space_str()))
-        # For the short display we are only going to use the additional information
-        # from the first audit message. For the vast majority of cases this info
-        # will always be the same anyway.
+        # For the short display just summarize and get the audit ids in there so that
+        # the user can look it up later if they want.
         if len(av.audit_msgs) > 0:
-            msg = av.audit_msgs[0]
-            s.append(' comm="%s" exe="%s" path="%s"' % (msg.comm, msg.exe, msg.path))
+            msgs = set()
+            for msg in av.audit_msgs:
+                msgs.add(msg)
+                if msg.related:
+                    msgs.update(msg.related)
+
+            exes = {x.exe for x in msgs if x.exe != ""}
+            cwds = {x.cwd for x in msgs if x.cwd != ""}
+            comms = {x.comm for x in msgs if x.comm != ""}
+            names = {x.name for x in msgs if x.name != ""}
+            proctitles = {x.proctitle for x in msgs if x.proctitle != ""}
+            audit_ids = {x.audit_id for x in msgs}
+            s.append(' ids="%s" comms="%s" exes="%s" paths="%s" cwds="%s" proctitles="%s"' % (",".join(audit_ids), ",".join(comms), ",".join(exes), ",".join(names), ",".join(cwds), ",".join(proctitles)))
         explain_interfaces()
     return s
 

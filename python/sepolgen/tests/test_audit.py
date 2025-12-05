@@ -71,11 +71,10 @@ xperms_without = """type=AVC msg=audit(1516626657.910:4461): avc:  denied  { ioc
 class TestAVCMessage(unittest.TestCase):
     def test_defs(self):
         avc = sepolgen.audit.AVCMessage(audit1)
-        sc = sepolgen.refpolicy.SecurityContext()
-        self.assertEqual(avc.scontext, sc)
-        self.assertEqual(avc.tcontext, sc)
-        self.assertEqual(avc.tclass, "")
-        self.assertEqual(avc.accesses, [])
+        self.assertEqual(avc.scontext, None)
+        self.assertEqual(avc.tcontext, None)
+        self.assertEqual(avc.tclass, None)
+        self.assertEqual(avc.accesses, None)
         self.assertEqual(avc.ioctlcmd, None)
 
     def test_granted(self):
@@ -174,7 +173,7 @@ class TestPathMessage(unittest.TestCase):
         path = sepolgen.audit.PathMessage(path1)
         recs = path1.split()
         path.from_split_string(recs)
-        self.assertEqual(path.path, "/usr/lib/sa/sa1")
+        self.assertEqual(path.name, "/usr/lib/sa/sa1")
 
 # TODO - add tests for the other message types
 
@@ -195,8 +194,8 @@ class TestAuditParser(unittest.TestCase):
         a = sepolgen.audit.AuditParser()
         a.parse_string(log2)
         self.assertEqual(len(a.avc_msgs), 2)
-        self.assertEqual(a.avc_msgs[0].path, "/usr/lib/sa/sa1")
-        self.assertEqual(a.avc_msgs[1].path, "/usr/lib/sa/sa1")
+        self.assertEqual(a.avc_msgs[0].name, "/usr/lib/sa/sa1")
+        self.assertEqual(a.avc_msgs[1].name, "/usr/lib/sa/sa1")
 
     def test_parse_file(self):
         f = open("audit.txt")

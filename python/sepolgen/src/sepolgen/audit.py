@@ -16,7 +16,7 @@
 # along with this program; if not, write to the Free Software
 # Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
 #
-
+import binascii
 import re
 import sys
 
@@ -41,7 +41,7 @@ def get_audit_boot_msgs():
     s = time.localtime(time.time() - off)
     bootdate = time.strftime("%x", s)
     boottime = time.strftime("%X", s)
-    output = subprocess.Popen(["/sbin/ausearch", "-m", "AVC,USER_AVC,MAC_POLICY_LOAD,DAEMON_START,SELINUX_ERR", "-ts", bootdate, boottime],
+    output = subprocess.Popen(["/sbin/ausearch", "--input-logs", "-m", "AVC,USER_AVC,MAC_POLICY_LOAD,MAC_CONFIG_CHANGE,PROCTITLE,CWD,DAEMON_START,SELINUX_ERR", "-ts", bootdate, boottime],
                               stdout=subprocess.PIPE).communicate()[0]
     if util.PY3:
         output = util.decode_input(output)
@@ -56,7 +56,7 @@ def get_audit_msgs():
        string contain all of the audit messages returned by ausearch.
     """
     import subprocess
-    output = subprocess.Popen(["/sbin/ausearch", "-m", "AVC,USER_AVC,MAC_POLICY_LOAD,DAEMON_START,SELINUX_ERR"],
+    output = subprocess.Popen(["/sbin/ausearch", "--input-logs", "-m", "AVC,USER_AVC,MAC_POLICY_LOAD,MAC_CONFIG_CHANGE,PROCTITLE,CWD,DAEMON_START,SELINUX_ERR"],
                               stdout=subprocess.PIPE).communicate()[0]
     if util.PY3:
         output = util.decode_input(output)
@@ -84,9 +84,51 @@ class AuditMessage:
     provides storage for the raw message (as a string) and a
     parsing function that does nothing.
     """
+    AUDIT_ID_RE = re.compile(r"audit\([0-9]+\.[0-9]+:(\d+)\):")
+
     def __init__(self, message):
         self.message = message
         self.header = ""
+        self.audit_id = None
+        self.name = ""
+        self.names = []
+        self.comm = ""
+        self.cwd = ""
+        self.exe = ""
+        self.proctitle = ""
+        # This is a pointer to a list of related audit messages
+        self.related = None
+
+    def pretty_print(self):
+        """Format audit message fields into a human readable string.
+
+        Returns:
+            str: Formatted string containing non-empty message fields
+        """
+        output = []
+        for attr, value in vars(self).items():
+            if value and (attr != "message" and attr != "related"):
+                if isinstance(value, list):
+                    if value:
+                        output.append(f"{attr}: {', '.join(str(x) for x in value)}")
+                else:
+                    output.append(f"{attr}: {value}")
+        return "\n".join(output)
+
+    def __str__(self):
+        return self.pretty_print()
+
+    def __repr__(self):
+        return self.pretty_print()
+
+    def parse_header(self):
+        """Parse the audit message header and store the audit_id
+        """
+        m = AuditMessage.AUDIT_ID_RE.search(self.header)
+        if m is None:
+            return
+        self.audit_id = m.group(1)
+
 
     def from_split_string(self, recs):
         """Parse a string that has been split into records by space into
@@ -100,14 +142,35 @@ class AuditMessage:
             if len(fields) != 2:
                 if msg[:6] == "audit(":
                     self.header = msg
+                    self.parse_header()
                     return
                 else:
                     continue
             
             if fields[0] == "msg":
                 self.header = fields[1]
+                self.parse_header()
                 return
 
+    def assign_field_from_rec(self, rec, substitutions=None):
+        """Assign a field from a record to this object."""
+        fields = rec.split("=")
+        if len(fields) != 2:
+            return
+        name = fields[0]
+        if substitutions is not None and name in substitutions:
+            name = substitutions[name]
+
+        value = fields[1]
+        if value[0] == '"':
+            value = value[1:-1]
+        if hasattr(self, name):
+            setattr(self, name, value)
+
+    def assign_fields_from_recs(self, recs, substitutions=None):
+        """Assign fields from a list of records to this object."""
+        for msg in recs:
+            self.assign_field_from_rec(msg, substitutions)
 
 class InvalidMessage(AuditMessage):
     """Class representing invalid audit messages. This is used to differentiate
@@ -122,18 +185,49 @@ class PathMessage(AuditMessage):
     """Class representing a path message"""
     def __init__(self, message):
         AuditMessage.__init__(self, message)
-        self.path = ""
+        self.inode = ""
+        self.dev = ""
+        self.mode = ""
+        self.ouid = ""
+        self.ogid = ""
+        self.rdev = ""
+        self.nametype = ""
 
     def from_split_string(self, recs):
         AuditMessage.from_split_string(self, recs)
-        
-        for msg in recs:
-            fields = msg.split("=")
-            if len(fields) != 2:
-                continue
-            if fields[0] == "path":
-                self.path = fields[1][1:-1]
-                return
+        self.assign_fields_from_recs(recs, substitutions={"path":"name"})
+
+
+class SyscallMessage(AuditMessage):
+    """Class representing a syscall message"""
+    def __init__(self, message):
+        AuditMessage.__init__(self, message)
+        self.arch = ""
+        self.syscall = ""
+        self.success = ""
+        self.exit = ""
+        self.a0 = ""
+        self.a1 = ""
+        self.a2 = ""
+        self.a3 = ""
+        self.items = ""
+        self.ppid = ""
+        self.pid = ""
+        self.auid = ""
+        self.uid = ""
+        self.gid = ""
+        self.euid = ""
+        self.suid = ""
+        self.fsuid = ""
+        self.tty = ""
+        self.ses = ""
+        self.key = ""
+
+    def from_split_string(self, recs):
+        AuditMessage.from_split_string(self, recs)
+        self.assign_fields_from_recs(recs)
+
+
 import selinux.audit2why as audit2why
 
 avcdict = {}
@@ -170,14 +264,11 @@ class AVCMessage(AuditMessage):
     """
     def __init__(self, message):
         AuditMessage.__init__(self, message)
-        self.scontext = refpolicy.SecurityContext()
-        self.tcontext = refpolicy.SecurityContext()
-        self.tclass = ""
+        self.scontext = None
+        self.tcontext = None
+        self.tclass = None
         self.comm = ""
-        self.exe = ""
-        self.path = ""
-        self.name = ""
-        self.accesses = []
+        self.accesses = None
         self.denial = True
         self.ioctlcmd = None
         self.type = audit2why.TERULE
@@ -189,6 +280,7 @@ class AVCMessage(AuditMessage):
         # position one beyond the open brace. It then adds the accesses until it finds
         # the close brace or the end of the list (which is an error if reached without
         # seeing a close brace).
+        self.accesses = []
         found_close = False
         i = start
         if i == (len(recs) - 1):
@@ -208,18 +300,14 @@ class AVCMessage(AuditMessage):
         AuditMessage.from_split_string(self, recs)        
         # FUTURE - fully parse avc messages and store all possible fields
         # Required fields
-        found_src = False
-        found_tgt = False
-        found_class = False
-        found_access = False
-        
+
         for i in range(len(recs)):
             if recs[i] == "{":
                 i = self.__parse_access(recs, i + 1)
-                found_access = True
                 continue
             elif recs[i] == "granted":
                 self.denial = False
+                continue
             
             fields = recs[i].split("=")
             if len(fields) != 2:
@@ -230,22 +318,15 @@ class AVCMessage(AuditMessage):
             elif fields[0] == "tcontext":
                 self.tcontext = refpolicy.SecurityContext(fields[1])
                 found_tgt = True
-            elif fields[0] == "tclass":
-                self.tclass = fields[1]
-                found_class = True
-            elif fields[0] == "comm":
-                self.comm = fields[1][1:-1]
-            elif fields[0] == "exe":
-                self.exe = fields[1][1:-1]
-            elif fields[0] == "name":
-                self.name = fields[1][1:-1]
             elif fields[0] == "ioctlcmd":
                 try:
                     self.ioctlcmd = int(fields[1], 16)
                 except ValueError:
                     pass
+            else:
+                self.assign_field_from_rec(recs[i], substitutions={"path":"name"})
 
-        if not found_src or not found_tgt or not found_class or not found_access:
+        if not self.scontext or not self.tcontext or not self.tclass or not self.accesses:
             raise ValueError("AVC message in invalid format [%s]\n" % self.message)
         self.analyze()
 
@@ -284,9 +365,22 @@ class AVCMessage(AuditMessage):
             avcdict[(scontext, tcontext, self.tclass, access_tuple)] = (self.type, self.data)
 
 class PolicyLoadMessage(AuditMessage):
-    """Audit message indicating that the policy was reloaded."""
+    """Audit message indicating that the policy was reloaded. Also used for MAC_CONFIG_CHANGE."""
     def __init__(self, message):
         AuditMessage.__init__(self, message)
+        self.auid = ""
+        self.old_enforcing = ""
+        self.new_enforcing = ""
+        self.op = ""
+        self.old_policyload = ""
+        self.new_policyload = ""
+        self.old_bool = ""
+        self.new_bool = ""
+        self.old_value = ""
+        self.new_value = ""
+        self.key = ""
+        self.subj = ""
+
 
 class DaemonStartMessage(AuditMessage):
     """Audit message indicating that a daemon was started."""
@@ -331,7 +425,33 @@ class ComputeSidMessage(AuditMessage):
             raise ValueError("Split string does not represent a valid compute sid message")
     def output(self):
         return "role %s types %s;\n" % (self.role, self.type)
-        
+
+class Proctitle(AuditMessage):
+    def __init__(self, message):
+        AuditMessage.__init__(self, message)
+
+    def decode_proctitle(self, hexstr):
+        data = binascii.unhexlify(hexstr)
+        parts = data.split(b'\x00')
+        args = [p.decode('utf-8', errors='replace') for p in parts if p]
+        return " ".join(args)
+
+    def from_split_string(self, recs):
+        AuditMessage.from_split_string(self, recs)
+        for i in range(len(recs)):
+            rec = recs[i]
+            if rec.startswith("proctitle="):
+                self.proctitle = self.decode_proctitle(rec.split("=")[1])
+                break
+
+class CWD(AuditMessage):
+    def __init__(self, message):
+        AuditMessage.__init__(self, message)
+
+    def from_split_string(self, recs):
+        AuditMessage.from_split_string(self, recs)
+        self.assign_fields_from_recs(recs)
+
 # Parser for audit messages
 
 class AuditParser:
@@ -362,11 +482,16 @@ class AuditParser:
 
     def __initialize(self):
         self.avc_msgs = []
+        self.all_msgs = []
         self.compute_sid_msgs = []
         self.invalid_msgs = []
         self.policy_load_msgs = []
         self.path_msgs = []
-        self.by_header = { }
+        self.proctitle_msgs = []
+        self.cwd_msgs = []
+        self.daemon_start_msgs = []
+        self.syscall_msgs = []
+        self.by_audit_id = { }
         self.check_input_file = False
                 
     # Low-level parsing function - tries to determine if this audit
@@ -385,33 +510,60 @@ class AuditParser:
     def __parse_line(self, line):
         # strip("\x1c\x1d\x1e\x85") is only needed for python2
         # since str.split() in python3 already does this
-        rec = [x.strip("\x1c\x1d\x1e\x85") for x in line.split()]
-        for i in rec:
-            found = False
-            if i == "avc:" or i == "message=avc:" or i == "msg='avc:":
-                msg = AVCMessage(line)
-                found = True
-            elif i == "security_compute_sid:":
-                msg = ComputeSidMessage(line)
-                found = True
-            elif i == "type=MAC_POLICY_LOAD" or i == "type=1403":
-                msg = PolicyLoadMessage(line)
-                found = True
-            elif i == "type=AVC_PATH":
-                msg = PathMessage(line)
-                found = True
-            elif i == "type=DAEMON_START":
-                msg = DaemonStartMessage(list)
-                found = True
-                
-            if found:
-                self.check_input_file = True
-                try:
-                    msg.from_split_string(rec)
-                except ValueError:
-                    msg = InvalidMessage(line)
-                return msg
-        return None
+        recs = [x.strip("\x1c\x1d\x1e\x85") for x in line.split()]
+        try:
+            msg = None
+            for rec in recs:
+                if rec == "----" or rec.startswith("time->"):
+                    return None
+                elif rec == "type=AVC" or rec == "avc:" or rec == "message=avc:" or rec == "msg='avc:":
+                    msg = AVCMessage(line)
+                    msg.from_split_string(recs)
+                    self.avc_msgs.append(msg)
+                elif rec == "security_compute_sid:":
+                    msg = ComputeSidMessage(line)
+                    msg.from_split_string(recs)
+                    self.compute_sid_msgs.append(msg)
+                elif rec == "type=MAC_POLICY_LOAD" or rec == "type=1403" or rec == "MAC_CONFIG_CHANGE":
+                    msg = PolicyLoadMessage(line)
+                    msg.from_split_string(recs)
+                    if self.last_load_only:
+                        self.__initialize()
+                    self.policy_load_msgs.append(msg)
+                elif rec == "type=AVC_PATH" or rec == "type=PATH":
+                    msg = PathMessage(line)
+                    msg.from_split_string(recs)
+                    self.path_msgs.append(msg)
+                elif rec == "type=DAEMON_START":
+                    msg = DaemonStartMessage(line)
+                    msg.from_split_string(recs)
+                    if self.last_load_only and msg.auditd:
+                        self.__initialize()
+                    self.daemon_start_msgs.append(msg)
+                elif rec == "type=PROCTITLE":
+                    msg = Proctitle(line)
+                    msg.from_split_string(recs)
+                    self.proctitle_msgs.append(msg)
+                elif rec == "type=CWD":
+                    msg = CWD(line)
+                    msg.from_split_string(recs)
+                    self.cwd_msgs.append(msg)
+                elif rec == "type=SYSCALL":
+                    msg = SyscallMessage(line)
+                    msg.from_split_string(recs)
+                    self.syscall_msgs.append(msg)
+
+                if msg is not None:
+                    self.check_input_file = True
+                    break
+
+            if msg is None:
+                msg = AuditMessage(line)
+        except ValueError:
+            msg = InvalidMessage(line)
+
+        return msg
+
 
     # Higher-level parse function - take a line, parse it into an
     # AuditMessage object, and store it in the appropriate list.
@@ -422,51 +574,45 @@ class AuditParser:
         msg = self.__parse_line(line)
         if msg is None:
             return
-
-        # Append to the correct list
-        if isinstance(msg, PolicyLoadMessage):
-            if self.last_load_only:
-                self.__initialize()
-        elif isinstance(msg, DaemonStartMessage):
-            # We initialize every time the auditd is started. This
-            # is less than ideal, but unfortunately it is the only
-            # way to catch reboots since the initial policy load
-            # by init is not stored in the audit log.
-            if msg.auditd and self.last_load_only:
-                self.__initialize()
-            self.policy_load_msgs.append(msg)
-        elif isinstance(msg, AVCMessage):
-            self.avc_msgs.append(msg)
-        elif isinstance(msg, ComputeSidMessage):
-            self.compute_sid_msgs.append(msg)
-        elif isinstance(msg, InvalidMessage):
-            self.invalid_msgs.append(msg)
-        elif isinstance(msg, PathMessage):
-            self.path_msgs.append(msg)
+        self.all_msgs.append(msg)
 
         # Group by audit header
-        if msg.header != "":
-            if msg.header in self.by_header:
-                self.by_header[msg.header].append(msg)
+        if msg.audit_id != "":
+            if msg.audit_id in self.by_audit_id:
+                self.by_audit_id[msg.audit_id].append(msg)
             else:
-                self.by_header[msg.header] = [msg]
+                self.by_audit_id[msg.audit_id] = [msg]
             
 
     # Post processing will add additional information from AVC messages
     # from related messages - only works on messages generated by
     # the audit system.
     def __post_process(self):
-        for value in self.by_header.values():
+        for value in self.by_audit_id.values():
             avc = []
-            path = None
+            names = []
+            comm = ""
+            proctitle = ""
             for msg in value:
-                if isinstance(msg, PathMessage):
-                    path = msg
-                elif isinstance(msg, AVCMessage):
+                msg.related = value
+                if msg.name != "":
+                    names.append(msg.name)
+                if msg.comm != "":
+                    comm = msg.comm
+                if msg.proctitle != "":
+                    proctitle = msg.proctitle
+                if isinstance(msg, AVCMessage):
                     avc.append(msg)
-            if len(avc) > 0 and path:
+            if len(names):
+                longest_name = sorted(names, key=len)[-1]
+            else:
+                longest_name = ""
+            if len(avc) > 0:
                 for a in avc:
-                    a.path = path.path
+                    a.name = longest_name
+                    a.names = names
+                    a.comm = comm
+                    a.proctitle = proctitle
 
     def parse_file(self, input):
         """Parse the contents of a file object. This method can be called
@@ -509,7 +655,7 @@ class AuditParser:
         return role_types
 
     def to_access(self, avc_filter=None, only_denials=True):
-        """Convert the audit logs access into a an access vector set.
+        """Convert the audit logs access into an access vector set.
 
         Convert the audit logs into an access vector set, optionally
         filtering the restults with the passed in filter object.
@@ -542,6 +688,8 @@ class AuditParser:
                     av.xperms["ioctl"] = xperm_set
 
                 av_set.add_av(av, audit_msg=avc)
+
+
 
         return av_set
 

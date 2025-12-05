@@ -747,7 +747,7 @@ def p_pcidevicecon(p):
 def p_devicetreecon(p):
     'devicetreecon : DEVICETREECON NUMBER context'
     c = refpolicy.DevicetTeeCon()
-    c.path = p[2]
+    c.name = p[2]
     c.context = p[3]
 
     p[0] = c
